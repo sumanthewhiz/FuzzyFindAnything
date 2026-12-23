@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using FuzzyFindAnything.Core;
 
 namespace FuzzyFindAnything.Tools;
 
@@ -20,7 +21,8 @@ public static class ReleasePackage
     private static readonly string[] Required =
     [
         "FuzzyFindAnything.exe", "FuzzyFindAnything.dll", "FuzzyFindAnything.runtimeconfig.json", "runtime.json",
-        "Get-Model.ps1", "Reset-Index.ps1", "QUICKSTART.md", "THIRD-PARTY-NOTICES.txt", "release-manifest.json", "model-manifest.json",
+        "Get-Model.ps1", "Reset-Index.ps1", "README.md", "QUICKSTART.md", "THIRD-PARTY-NOTICES.txt", "release-manifest.json", "model-manifest.json",
+        "public-model-manifest.json",
         "engine/FuzzyFindAnything.Engine.exe", "engine/ffa_diskann.dll", "engine/libiomp5md.dll", "engine/e_sqlite3.dll",
         "inference/FuzzyFindAnything.Inference.exe", "inference/onnxruntime.dll",
         "hf-inference/FuzzyFindAnything.HuggingFaceInference.exe", "hf-inference/onnxruntime.dll", "hf-inference/DirectML.dll",
@@ -45,6 +47,8 @@ public static class ReleasePackage
                 parts.Any(part => part == ".." || part == ".") || !entries.TryAdd(name, entry))
                 throw new InvalidDataException("Unsafe or duplicate archive path: " + name);
             string leaf = parts[^1].ToLowerInvariant();
+            if (leaf.EndsWith(".zip", StringComparison.Ordinal))
+                throw new InvalidDataException("Release packages must contain application files directly, not nested ZIPs: " + name);
             if (parts.Any(part => part.ToLowerInvariant() is ".git" or ".github" or ".runtime" or "__pycache__" or "site-packages" or "models" or "data" or "corpus" or "index") ||
                 leaf is "settings.xml" or "engine.lock" or "catalog.sqlite3" or "catalog.sqlite3-wal" or "catalog.sqlite3-shm" or ".env" or
                     "provider.json" or "provider-settings.json" or "provider-model.json" or "ffa_provider_bridge.dll" or
@@ -53,6 +57,7 @@ public static class ReleasePackage
                 leaf.EndsWith(".pyd", StringComparison.OrdinalIgnoreCase) || leaf.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase) ||
                 leaf.EndsWith(".onnxe", StringComparison.OrdinalIgnoreCase) || leaf.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase) ||
                 leaf.EndsWith(".onnx.data", StringComparison.OrdinalIgnoreCase) || leaf.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) ||
+                leaf.EndsWith(".onnx_data", StringComparison.OrdinalIgnoreCase) || leaf is "tokenizer.model" or "tokenizer.json" ||
                 leaf.StartsWith("python", StringComparison.OrdinalIgnoreCase) ||
                 leaf.EndsWith(".log", StringComparison.OrdinalIgnoreCase) || leaf.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Development, user, model or interpreter payload found: " + name);
@@ -60,8 +65,15 @@ public static class ReleasePackage
         foreach (string name in Required)
             if (!entries.ContainsKey(name)) throw new InvalidDataException("Required release file is missing: " + name);
         if (Version.TryParse(version.Split('-')[0], out var releaseVersion) && releaseVersion.Major >= 2)
-            foreach (string name in new[] { "LICENSE", "APPLICATION-LICENSE", "CONTRIBUTING.md", "SECURITY.md", "THIRD-PARTY-NOTICES.md" })
-                if (!entries.ContainsKey(name)) throw new InvalidDataException("Required licensing/contribution document is missing: " + name);
+        {
+            foreach (string name in new[] { "LICENSE", "APPLICATION-LICENSE", "CONTRIBUTING.md", "SECURITY.md", "THIRD-PARTY-NOTICES.md",
+                "docs/ARCHITECTURE.md", "docs/CHUNKING.md", "docs/MIGRATION.md", "docs/MODEL-COMPATIBILITY.md", "docs/VALIDATION.md" })
+                if (!entries.ContainsKey(name)) throw new InvalidDataException("Required release document is missing: " + name);
+            using var license = entries["LICENSE"].Open();
+            using var applicationLicense = entries["APPLICATION-LICENSE"].Open();
+            if (!SHA256.HashData(license).SequenceEqual(SHA256.HashData(applicationLicense)))
+                throw new InvalidDataException("The application license copies do not match.");
+        }
         using var configuration = ReadJson(entries["runtime.json"]);
         if (configuration.RootElement.EnumerateObject().Count() != RuntimePaths.Count)
             throw new InvalidDataException("Unexpected runtime configuration.");
@@ -69,10 +81,25 @@ public static class ReleasePackage
             if (!configuration.RootElement.TryGetProperty(field.Key, out var value) || value.GetString() != field.Value)
                 throw new InvalidDataException("Runtime paths must be relative and match the supported deployment layout.");
         using var manifest = ReadJson(entries["release-manifest.json"]);
+        using (var embedded = typeof(EmbeddingRecipes).Assembly.GetManifestResourceStream("FuzzyFindAnything.PublicModel.json")!)
+        using (var packaged = entries["public-model-manifest.json"].Open())
+            if (!SHA256.HashData(embedded).SequenceEqual(SHA256.HashData(packaged)))
+                throw new InvalidDataException("The packaged public-model manifest differs from the embedded runtime contract.");
+        if (entries.TryGetValue("legacy-model-source.json", out var sourceEntry))
+        {
+            using var source = ReadJson(sourceEntry);
+            if (!Uri.TryCreate(source.RootElement.GetProperty("base_uri").GetString(), UriKind.Absolute, out var uri) ||
+                uri.Scheme != "https" || uri.UserInfo.Length > 0 || uri.Query.Length > 0 || uri.Fragment.Length > 0)
+                throw new InvalidDataException("The optional model source is unsafe.");
+        }
         var root = manifest.RootElement;
         if (root.GetProperty("schema_version").GetInt32() != 2 || root.GetProperty("runtime_id").GetString() != runtime ||
             root.GetProperty("version").GetString() != version || root.GetProperty("model").GetProperty("bundled").GetBoolean())
             throw new InvalidDataException("Release/model identity differs from the requested package.");
+        if (root.GetProperty("model").GetProperty("id").GetString() != ModelSelection.DefaultUrl ||
+            root.GetProperty("model").GetProperty("revision").GetString() != EmbeddingRecipes.PublicDefault.Revision ||
+            root.GetProperty("source_repository").GetString() != "https://github.com/sumanthewhiz/FuzzyFindAnything")
+            throw new InvalidDataException("Release provenance or public-model revision differs from this application.");
         if (!root.GetProperty("packages").EnumerateArray().Any(value => value.GetProperty("name").GetString() == "Microsoft.DiskANN"))
             throw new InvalidDataException("The native component inventory is incomplete.");
         var listed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -110,6 +137,7 @@ public static class ReleasePackage
     {
         string root = Path.Combine(Path.GetTempPath(), "ffa relocated-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        Exception? primary = null;
         try
         {
             ZipFile.ExtractToDirectory(archive, root);
@@ -126,13 +154,22 @@ public static class ReleasePackage
             if (Directory.Exists(Path.Combine(root, "missing-model"))) throw new InvalidDataException("Verification created an empty model directory.");
             Console.WriteLine("Relocated native runtime smoke passed with Python absent from PATH.");
         }
+        catch (Exception error) { primary = error; throw; }
         finally
         {
             for (int attempt = 0; Directory.Exists(root); attempt++)
             {
                 try { Directory.Delete(root, true); }
-                catch (Exception error) when (attempt < 60 && error is IOException or UnauthorizedAccessException)
-                { await Task.Delay(500, CancellationToken.None); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (attempt >= 60)
+                    {
+                        if (primary is null) throw;
+                        Console.Error.WriteLine($"Cleanup also failed at {root}: {error.Message}");
+                        break;
+                    }
+                    await Task.Delay(500, CancellationToken.None);
+                }
             }
         }
     }
